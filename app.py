@@ -85,55 +85,100 @@ def make_xy(shoes, w=20):
         return None, None
     return torch.tensor(X, dtype=torch.long), torch.tensor(Y, dtype=torch.float32)
 
-def train_models():
+def train_models(min_samples=20):
     d = load_db()
-    X, Y = make_xy(d["shoes"])
-    if X is None or len(X) < 100:
+
+    # 완료된 슈 + 현재 진행 중인 슈의 "이미 나온 결과"만 학습에 사용
+    # 다음 판의 정답을 미리 보는 데이터 누수는 없음.
+    training_shoes = list(d["shoes"])
+    if len(clean(d.get("live", []))) >= 21:
+        training_shoes.append(d["live"])
+
+    X, Y = make_xy(training_shoes)
+    samples = 0 if X is None else len(X)
+
+    if X is None or samples < min_samples:
         return {
             "trained": False,
-            "samples": 0 if X is None else len(X),
-            "reason": "실제 순서 학습표본 100개 미만",
+            "samples": samples,
+            "reason": f"학습표본 {min_samples}개 미만",
         }
 
-    cut = max(1, int(len(X) * 0.8))
+    # 데이터가 적을 때도 검증셋이 최소 1개는 남도록 분리
+    if samples >= 10:
+        cut = min(samples - 1, max(1, int(samples * 0.8)))
+    else:
+        cut = samples
+
     xt, yt = X[:cut], Y[:cut]
     xv, yv = X[cut:], Y[cut:]
+
+    # 매 학습 때 모델을 새로 초기화해 이전 학습 찌꺼기 누적을 방지
+    global gru, trf
+    gru = GRU()
+    trf = Transformer()
 
     opt = torch.optim.Adam(list(gru.parameters()) + list(trf.parameters()), lr=0.002)
     loss = nn.BCEWithLogitsLoss()
 
     gru.train()
     trf.train()
-    for _ in range(40):
+    for _ in range(30):
         opt.zero_grad()
         l = loss(gru(xt), yt) + loss(trf(xt), yt)
         l.backward()
         opt.step()
 
-    torch.save({"gru": gru.state_dict(), "trf": trf.state_dict()}, MODEL)
     gru.eval()
     trf.eval()
 
     with torch.no_grad():
-        ga = ((torch.sigmoid(gru(xv)) >= 0.5) == yv.bool()).float().mean().item() if len(xv) else 0
-        ta = ((torch.sigmoid(trf(xv)) >= 0.5) == yv.bool()).float().mean().item() if len(xv) else 0
+        if len(xv):
+            ga = ((torch.sigmoid(gru(xv)) >= 0.5) == yv.bool()).float().mean().item()
+            ta = ((torch.sigmoid(trf(xv)) >= 0.5) == yv.bool()).float().mean().item()
+        else:
+            ga = ta = 0.0
+
+    torch.save({
+        "gru": gru.state_dict(),
+        "trf": trf.state_dict(),
+        "samples": samples,
+        "gru_validation": ga,
+        "transformer_validation": ta,
+    }, MODEL)
 
     return {
         "trained": True,
-        "samples": len(X),
+        "samples": samples,
         "gru_validation": ga,
         "transformer_validation": ta,
     }
 
 def load_models():
+    global gru, trf
     if not MODEL.exists():
         return False
-    z = torch.load(MODEL, map_location="cpu")
-    gru.load_state_dict(z["gru"])
-    trf.load_state_dict(z["trf"])
-    gru.eval()
-    trf.eval()
-    return True
+    try:
+        z = torch.load(MODEL, map_location="cpu")
+        gru.load_state_dict(z["gru"])
+        trf.load_state_dict(z["trf"])
+        gru.eval()
+        trf.eval()
+        return True
+    except Exception:
+        # 손상되었거나 코드 변경으로 호환되지 않는 모델 파일은 삭제 후 재학습 가능하게 처리
+        try:
+            MODEL.unlink()
+        except Exception:
+            pass
+        return False
+
+def ensure_models():
+    """모델 파일이 없을 때 저장된 결과로 자동 재학습한다."""
+    if load_models():
+        return True
+    result = train_models(min_samples=20)
+    return bool(result.get("trained"))
 
 def stat_prob(seq):
     s = clean(seq)
@@ -163,61 +208,69 @@ def predict(seq, min_hands=10, stat_threshold=0.58, model_threshold=0.54):
             "status": "학습중",
             "final": None,
             "need": min_hands - len(s),
+            "probabilities": {"통계AI": 0.5, "GRU": 0.5, "Transformer": 0.5},
+            "directions": {"통계AI": "-", "GRU": "-", "Transformer": "-"},
+            "confidence_pass": {"통계AI": False, "GRU": False, "Transformer": False},
             "all_agree": False,
-            "trained": load_models(),
+            "trained": False,
+            "threshold": model_threshold,
         }
 
     sp = stat_prob(s)
     stat_dir = "P" if sp >= 0.5 else "B"
     stat_conf = max(sp, 1 - sp)
-    ready = load_models()
 
-    # 모델 학습 전: 통계 AI가 58% 이상이면 픽
-    if not ready or len(s) < 20:
-        final = stat_dir if stat_conf >= stat_threshold else None
+    # 모델이 없으면 현재까지 저장된 결과로 자동 학습 시도
+    ready = ensure_models()
+
+    if ready and len(s) >= 20:
+        x = torch.tensor([encode(s)[-20:]], dtype=torch.long)
+        with torch.no_grad():
+            gp = torch.sigmoid(gru(x)).item()
+            tp = torch.sigmoid(trf(x)).item()
+
+        probs = {"통계AI": sp, "GRU": gp, "Transformer": tp}
+        dirs = {k: "P" if v >= 0.5 else "B" for k, v in probs.items()}
+        conf = {k: max(v, 1-v) >= model_threshold for k, v in probs.items()}
+
+        p_votes = sum(1 for v in dirs.values() if v == "P")
+        majority = "P" if p_votes >= 2 else "B"
+        all_agree = len(set(dirs.values())) == 1
+
+        # 3개 모두 일치 + 모두 기준 통과
+        if all_agree and all(conf.values()):
+            final = majority
+        else:
+            # 같은 방향 모델 중 2개 이상이 신뢰도 기준 통과하면 일반 픽
+            supporters = [k for k, v in dirs.items() if v == majority and conf[k]]
+            final = majority if len(supporters) >= 2 else None
+
         return {
-            "status": "픽" if final else "보류",
+            "status": "3개 일치 픽" if final and all_agree else ("2개 이상 일치 픽" if final else "보류"),
             "final": final,
-            "probabilities": {"통계AI": sp, "GRU": 0.5, "Transformer": 0.5},
-            "directions": {"통계AI": stat_dir, "GRU": "-", "Transformer": "-"},
-            "confidence_pass": {
-                "통계AI": stat_conf >= stat_threshold,
-                "GRU": False,
-                "Transformer": False,
-            },
-            "all_agree": False,
-            "trained": ready,
-            "threshold": stat_threshold,
+            "probabilities": probs,
+            "directions": dirs,
+            "confidence_pass": conf,
+            "all_agree": all_agree,
+            "trained": True,
+            "threshold": model_threshold,
         }
 
-    x = torch.tensor([encode(s)[-20:]], dtype=torch.long)
-    with torch.no_grad():
-        gp = torch.sigmoid(gru(x)).item()
-        tp = torch.sigmoid(trf(x)).item()
-
-    probs = {"통계AI": sp, "GRU": gp, "Transformer": tp}
-    dirs = {k: "P" if v >= 0.5 else "B" for k, v in probs.items()}
-    conf = {k: max(v, 1-v) >= model_threshold for k, v in probs.items()}
-
-    p_votes = sum(1 for v in dirs.values() if v == "P")
-    majority = "P" if p_votes >= 2 else "B"
-    all_agree = len(set(dirs.values())) == 1
-
-    if all_agree and all(conf.values()):
-        final = majority
-    else:
-        supporters = [k for k, v in dirs.items() if v == majority and conf[k]]
-        final = majority if len(supporters) >= 2 else None
-
+    # 아직 딥러닝 모델 학습표본이 부족한 동안에는 통계 AI만 사용
+    final = stat_dir if stat_conf >= stat_threshold else None
     return {
-        "status": "픽" if final else "보류",
+        "status": "통계 AI 픽" if final else "보류",
         "final": final,
-        "probabilities": probs,
-        "directions": dirs,
-        "confidence_pass": conf,
-        "all_agree": all_agree,
-        "trained": ready,
-        "threshold": model_threshold,
+        "probabilities": {"통계AI": sp, "GRU": 0.5, "Transformer": 0.5},
+        "directions": {"통계AI": stat_dir, "GRU": "-", "Transformer": "-"},
+        "confidence_pass": {
+            "통계AI": stat_conf >= stat_threshold,
+            "GRU": False,
+            "Transformer": False,
+        },
+        "all_agree": False,
+        "trained": False,
+        "threshold": stat_threshold,
     }
 
 def current_stats(d=None):
@@ -312,7 +365,13 @@ def result(x: R):
     record["bankroll_after"] = d["bankroll"]
     d["history"].append(record)
     save_db(d)
-    return state_payload(d)
+
+    # 진행 중인 슈에서도 충분한 표본이 쌓이면 주기적으로 모델 갱신
+    pb_count = len(clean(d["live"]))
+    if pb_count >= 25 and pb_count % 10 == 5:
+        train_models(min_samples=20)
+
+    return state_payload(load_db())
 
 @app.post("/undo")
 def undo():
@@ -365,7 +424,8 @@ def import_shoe(x: S):
     d = load_db()
     d["shoes"].append(x.results)
     save_db(d)
-    return {"shoes": len(d["shoes"])}
+    training = train_models(min_samples=20)
+    return {"shoes": len(d["shoes"]), "training": training}
 
 @app.post("/train")
 def train():
