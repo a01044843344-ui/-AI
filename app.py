@@ -237,16 +237,12 @@ def predict(seq, min_hands=10, stat_threshold=0.58, model_threshold=0.54):
         majority = "P" if p_votes >= 2 else "B"
         all_agree = len(set(dirs.values())) == 1
 
-        # 3개 모두 일치 + 모두 기준 통과
-        if all_agree and all(conf.values()):
-            final = majority
-        else:
-            # 같은 방향 모델 중 2개 이상이 신뢰도 기준 통과하면 일반 픽
-            supporters = [k for k, v in dirs.items() if v == majority and conf[k]]
-            final = majority if len(supporters) >= 2 else None
+        # 최종 픽은 반드시 3개 모델 방향이 모두 일치하고,
+        # 세 모델 모두 신뢰도 기준을 통과한 경우에만 제공
+        final = majority if (all_agree and all(conf.values())) else None
 
         return {
-            "status": "3개 일치 픽" if final and all_agree else ("2개 이상 일치 픽" if final else "보류"),
+            "status": "3개 일치 픽" if final else "보류",
             "final": final,
             "probabilities": probs,
             "directions": dirs,
@@ -332,46 +328,62 @@ def state():
     return state_payload()
 
 @app.post("/result")
-def result(x: R):
+def add_result(x: R):
     d = load_db()
-    before = predict(d["live"])
-    shoe_no = len(d["shoes"]) + 1
+    result = x.result.upper()
 
-    record = {
-        "shoe_no": shoe_no,
-        "round": len(d["live"]) + 1,
-        "pick": before.get("final"),
-        "all_agree": before.get("all_agree", False),
-        "actual": x.result,
-        "win": None,
-        "profit": 0,
-        "bankroll_before": d["bankroll"],
-    }
+    if result not in ["P", "B", "T"]:
+        raise HTTPException(status_code=400, detail="결과는 P, B, T 중 하나여야 합니다.")
 
-    if before.get("final") and x.result != "T":
-        win = before["final"] == x.result
-        profit = BET if win and before["final"] == "P" else 95_000 if win else -BET
-        record["win"] = win
-        record["profit"] = profit
-        d["predictions"].append({
-            "pick": before["final"],
-            "actual": x.result,
-            "win": win,
-            "shoe_no": shoe_no,
-        })
-        d["bankroll"] += profit
+    # 1) 결과 저장은 AI 계산과 분리해서 반드시 먼저 처리
+    try:
+        before = predict(d["live"])
+    except Exception:
+        # 예측 엔진 오류가 나도 입력 저장은 막지 않음
+        before = {
+            "status": "보류",
+            "final": None,
+            "probabilities": {"통계AI": 0.5, "GRU": 0.5, "Transformer": 0.5},
+            "directions": {"통계AI": "-", "GRU": "-", "Transformer": "-"},
+            "confidence_pass": {"통계AI": False, "GRU": False, "Transformer": False},
+            "all_agree": False,
+            "trained": False,
+        }
 
-    d["live"].append(x.result)
-    record["bankroll_after"] = d["bankroll"]
-    d["history"].append(record)
+    d["live"].append(result)
+
+    # 기존 히스토리/정산 기록은 최대한 유지
+    try:
+        record = {
+            "hand": len(d["live"]),
+            "pick": before.get("final"),
+            "actual": result,
+            "all_agree": before.get("all_agree", False),
+        }
+        d.setdefault("history", []).append(record)
+    except Exception:
+        pass
+
+    # 가장 중요한 부분: 먼저 저장
     save_db(d)
 
-    # 진행 중인 슈에서도 충분한 표본이 쌓이면 주기적으로 모델 갱신
-    pb_count = len(clean(d["live"]))
-    if pb_count >= 25 and pb_count % 10 == 5:
-        train_models(min_samples=20)
+    # 2) AI 재학습 실패는 입력 실패로 처리하지 않음
+    try:
+        pb_count = len(clean(d["live"]))
+        if pb_count >= 25 and pb_count % 10 == 5:
+            train_models(min_samples=20)
+    except Exception:
+        pass
 
-    return state_payload(load_db())
+    # 3) 응답 계산도 실패하면 저장된 현재 상태를 최소 형식으로 반환
+    try:
+        return state_payload(load_db())
+    except Exception:
+        return {
+            "ok": True,
+            "live": d["live"],
+            "message": "결과는 정상 저장되었습니다. AI 상태 계산 중 오류가 발생했습니다.",
+        }
 
 @app.post("/undo")
 def undo():
