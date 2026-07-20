@@ -1,0 +1,50 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>바카라 트리플 AI 프로 모바일</title>
+<style>
+body{font-family:system-ui;max-width:760px;margin:auto;padding:14px;background:#f4f4f4}.card{background:#fff;padding:15px;margin:10px 0;border-radius:14px}
+button{padding:13px;margin:3px;font-size:17px;border:0;border-radius:9px}.p{background:#2677ee;color:white}.b{background:#e24a4a;color:white}.t{background:#259b68;color:white}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.big{font-size:24px;font-weight:800}.muted{font-size:13px;color:#666}.good{color:#087f23}.bad{color:#b00020}
+table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid #ddd;text-align:center}
+</style></head><body>
+<h1>바카라 트리플 AI 프로 모바일</h1>
+<p class=muted>실제 GRU + Transformer + 통계 AI. 직전 테스트 성적은 기준선으로만 보존하며 새 학습에는 넣지 않습니다.</p>
+
+<div class=card><h2>실제 결과 입력</h2>
+<button class=p onclick="add('P')">플레이어 P</button><button class=b onclick="add('B')">뱅커 B</button><button class=t onclick="add('T')">타이 T</button>
+<button onclick="endShoe()">슈 종료·재학습</button></div>
+
+<div class=card><h2>3개 모델</h2><div class=grid>
+<div>통계 AI<div class=big id=s>-</div><small id=sp>-</small></div>
+<div>GRU<div class=big id=g>-</div><small id=gp>-</small></div>
+<div>Transformer<div class=big id=t>-</div><small id=tp>-</small></div></div>
+<hr><div>최종 검증픽</div><div class=big id=f>학습중</div></div>
+
+<div class=card><h2>현재 슈</h2><div id=live></div><p id=meta></p></div>
+
+<div class=card><h2>승률 변화</h2>
+<table><thead><tr><th>구분</th><th>픽</th><th>승</th><th>패</th><th>승률</th></tr></thead><tbody>
+<tr><td>직전 10판 기준선</td><td>179</td><td>83</td><td>96</td><td>46.37%</td></tr>
+<tr><td>직전 15판 기준선</td><td>164</td><td>77</td><td>87</td><td>46.95%</td></tr>
+<tr><td>직전 20판 기준선</td><td>139</td><td>68</td><td>71</td><td>48.92%</td></tr>
+<tr><td><b>새 실제 AI OOS</b></td><td id=np>0</td><td id=nw>0</td><td id=nl>0</td><td id=na>0%</td></tr>
+</tbody></table>
+<p id=delta class=muted></p></div>
+
+<script>
+async function refresh(){
+ let st=await(await fetch('/state')).json(),r=st.prediction;
+ live.textContent=st.live.join(' '); meta.textContent=`현재 ${st.live.length}판 · 저장 슈 ${st.shoes}개`;
+ if(r.probabilities){let x=r.probabilities,d=r.directions;
+  s.textContent=d['통계AI'];sp.textContent=`P ${(x['통계AI']*100).toFixed(1)}%`;
+  g.textContent=d.GRU;gp.textContent=`P ${(x.GRU*100).toFixed(1)}%`;
+  t.textContent=d.Transformer;tp.textContent=`P ${(x.Transformer*100).toFixed(1)}%`;
+ }
+ f.textContent=r.final||r.status;
+ let z=st.stats;np.textContent=z.picks;nw.textContent=z.wins;nl.textContent=z.losses;na.textContent=(z.accuracy*100).toFixed(2)+'%';
+ let base=st.baseline.warmup_20.accuracy*100, diff=z.picks?z.accuracy*100-base:0;
+ delta.textContent=z.picks?`직전 20판 기준선(48.92%) 대비 ${diff>=0?'+':''}${diff.toFixed(2)}%p 변화`:'새 OOS 픽이 아직 없습니다.';
+}
+async function add(result){await fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({result})});refresh()}
+async function endShoe(){let r=await(await fetch('/shoe/end',{method:'POST'})).json();alert(r.training.trained?'슈 저장 및 실제 AI 재학습 완료':'슈 저장 완료. 실제 순서 학습표본이 더 필요합니다.');refresh()}
+refresh();
+</script></body></html>

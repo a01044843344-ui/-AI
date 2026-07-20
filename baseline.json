@@ -1,0 +1,30 @@
+{
+  "source": "사용자가 제공한 직전 테스트 결과",
+  "warmup_10": {
+    "picks": 179,
+    "wins": 83,
+    "losses": 96,
+    "accuracy": 0.46368715083798884
+  },
+  "warmup_15": {
+    "picks": 164,
+    "wins": 77,
+    "losses": 87,
+    "accuracy": 0.4695121951219512
+  },
+  "warmup_20": {
+    "picks": 139,
+    "wins": 68,
+    "losses": 71,
+    "accuracy": 0.4892086330935252
+  },
+  "deep_detail": {
+    "wins": 219,
+    "losses": 234,
+    "accuracy": 0.48344370860927155
+  },
+  "bankroll_start": 3000000,
+  "bankroll_last_reported": 1725000,
+  "net_last_reported": -1275000,
+  "note": "원시 P/B/T 순서가 없어 이 수치는 기존 성과 기준선으로만 저장됩니다. 새 AI 학습에는 사용하지 않습니다."
+}
