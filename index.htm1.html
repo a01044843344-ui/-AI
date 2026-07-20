@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>바카라 트리플 AI 프로</title>
+<style>
+:root{--p:#1769e0;--b:#e14343;--t:#1b9a65;--bg:#f2f2f2;--card:#fff;--text:#111;--line:#ddd}
+*{box-sizing:border-box}body{font-family:Arial,sans-serif;background:var(--bg);margin:0;color:var(--text)}
+.wrap{max-width:1100px;margin:auto;padding:16px}.card{background:var(--card);border-radius:18px;padding:20px;margin-bottom:14px;box-shadow:0 1px 2px #ddd}
+h1{font-size:30px;margin:4px 0 18px}h2{font-size:24px;margin:0 0 14px}.row{display:flex;gap:10px;flex-wrap:wrap}
+button{border:0;border-radius:12px;padding:14px 18px;font-size:18px;font-weight:800;cursor:pointer}.p{background:var(--p);color:#fff}.b{background:var(--b);color:#fff}.t{background:var(--t);color:#fff}.gray{background:#e9e9e9}.dark{background:#222;color:#fff}
+.pickbox{text-align:center;padding:24px;border-radius:18px;background:#101827;color:#fff}.picktitle{font-size:18px;opacity:.8}.pickmain{font-size:54px;font-weight:900;margin:8px 0}
+.picksub{font-size:18px}.agree{color:#4ee092}.hold{color:#ffd166}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.model{padding:14px;border:1px solid #eee;border-radius:12px}.big{font-size:30px;font-weight:900}
+.statsgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.stat{background:#f7f7f7;border-radius:12px;padding:14px;text-align:center}.stat b{font-size:24px}
+.roadwrap{overflow:auto}.road{display:grid;grid-auto-flow:column;grid-template-rows:repeat(6,34px);grid-auto-columns:34px;gap:4px;min-height:224px;padding:8px}
+.cell{width:30px;height:30px;border-radius:50%;border:3px solid;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:900;background:#fff}
+.cell.P{border-color:var(--p);color:var(--p)}.cell.B{border-color:var(--b);color:var(--b)}.cell.T{border-color:var(--t);color:var(--t);border-radius:8px}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{padding:9px;border-bottom:1px solid var(--line);text-align:center}.pos{color:#159447;font-weight:900}.neg{color:#d33;font-weight:900}
+.badge{padding:5px 8px;border-radius:8px;font-weight:900}.badge.win{background:#dff8e8;color:#168a47}.badge.loss{background:#fde2e2;color:#c52d2d}.badge.wait{background:#eee;color:#666}
+.summary{font-size:18px;line-height:1.7}.settle{font-weight:900;font-size:22px}.money{font-size:28px;font-weight:900}
+@media(max-width:760px){.grid3,.statsgrid{grid-template-columns:1fr 1fr}.pickmain{font-size:46px}table{font-size:12px}th,td{padding:7px 4px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>바카라 트리플 AI 프로 모바일 클라우드</h1>
+
+<div class="card">
+  <div class="pickbox">
+    <div class="picktitle">3개 모델 최종 일치 픽</div>
+    <div id="finalPick" class="pickmain hold">보류</div>
+    <div id="pickSub" class="picksub">3개 모델이 모두 일치하고 기준 확률을 통과할 때만 픽 표시</div>
+  </div>
+</div>
+
+<div class="card">
+<h2>실제 결과 입력</h2>
+<div class="row">
+<button class="p" onclick="sendResult('P')">플레이어 P</button>
+<button class="b" onclick="sendResult('B')">뱅커 B</button>
+<button class="t" onclick="sendResult('T')">타이 T</button>
+<button class="gray" onclick="undo()">↩ 마지막 입력 취소</button>
+<button class="dark" onclick="endShoe()">현재 슈 정산·마감</button>
+</div>
+</div>
+
+<div class="card">
+<h2>현재 슈 · 카지노 로드</h2>
+<div class="roadwrap"><div id="road" class="road"></div></div>
+<div id="shoeInfo" class="summary"></div>
+</div>
+
+<div class="card">
+<h2>현재 슈 실전 현황</h2>
+<div class="statsgrid">
+<div class="stat">현재 슈<br><b id="shoeNo">1슈</b></div>
+<div class="stat">진행 판수<br><b id="rounds">0판</b></div>
+<div class="stat">3개 일치 배팅<br><b id="shoePicks">0회</b></div>
+<div class="stat">현재 슈 손익<br><b id="shoeProfit">0원</b></div>
+<div class="stat">당첨<br><b id="shoeWins">0</b></div>
+<div class="stat">미당첨<br><b id="shoeLosses">0</b></div>
+<div class="stat">시작금액<br><b>3,000,000원</b></div>
+<div class="stat">1회 배팅<br><b>100,000원</b></div>
+</div>
+</div>
+
+<div class="card">
+<h2>3개 모델 상태</h2>
+<div class="grid3">
+<div class="model"><div>통계 AI</div><div id="statDir" class="big">-</div><div id="statProb">-</div></div>
+<div class="model"><div>GRU</div><div id="gruDir" class="big">-</div><div id="gruProb">-</div></div>
+<div class="model"><div>Transformer</div><div id="trfDir" class="big">-</div><div id="trfProb">-</div></div>
+</div>
+</div>
+
+<div class="card">
+<h2>현재 슈 배팅 내역</h2>
+<div id="moneyInfo" class="summary"></div>
+<div style="overflow-x:auto">
+<table>
+<thead><tr><th>판</th><th>3개 일치 픽</th><th>실제 결과</th><th>당첨/미당첨</th><th>손익</th><th>잔액</th></tr></thead>
+<tbody id="history"></tbody>
+</table>
+</div>
+</div>
+
+<div class="card">
+<h2>슈별 정산 기록</h2>
+<div style="overflow-x:auto">
+<table>
+<thead><tr><th>슈</th><th>진행판수</th><th>배팅수</th><th>당첨</th><th>미당첨</th><th>슈 손익</th><th>마감잔액</th></tr></thead>
+<tbody id="settlements"></tbody>
+</table>
+</div>
+</div>
+
+<div class="card">
+<h2>전체 누적</h2>
+<div class="statsgrid">
+<div class="stat">현재 잔액<br><b id="bankroll">3,000,000원</b></div>
+<div class="stat">누적 배팅<br><b id="totalPicks">0회</b></div>
+<div class="stat">누적 당첨<br><b id="totalWins">0</b></div>
+<div class="stat">누적 미당첨<br><b id="totalLosses">0</b></div>
+</div>
+</div>
+</div>
+
+<script>
+async function api(url,opts={}){
+  const r=await fetch(url,opts);
+  if(!r.ok){
+    let m='오류';
+    try{const j=await r.json();m=j.detail||m}catch(e){}
+    alert(m);throw new Error(m);
+  }
+  return r.json();
+}
+function pct(v){return v==null?'-':(v*100).toFixed(1)+'%'}
+function fmt(n){return Number(n||0).toLocaleString()+'원'}
+function dir(v){return v||'-'}
+
+function renderRoad(items){
+  const road=document.getElementById('road');
+  road.innerHTML='';
+  let col=1,row=1,prev=null;
+  items.forEach((x,i)=>{
+    if(i===0){col=1;row=1}
+    else if(x===prev && row<6){row++}
+    else{col++;row=1}
+    const el=document.createElement('div');
+    el.className='cell '+x;
+    el.textContent=x;
+    el.style.gridColumn=col;
+    el.style.gridRow=row;
+    el.title=(i+1)+'판 '+x;
+    road.appendChild(el);
+    prev=x;
+  });
+}
+
+async function refresh(){
+  const s=await api('/state');
+  const p=s.prediction||{},probs=p.probabilities||{},dirs=p.directions||{};
+  const fp=document.getElementById('finalPick');
+  if(p.final){
+    fp.textContent=p.final==='P'?'플레이어 P':'뱅커 B';
+    fp.className='pickmain agree';
+    document.getElementById('pickSub').textContent='3개 모델 방향 일치 + 신뢰 기준 통과';
+  }else{
+    fp.textContent='보류';
+    fp.className='pickmain hold';
+    document.getElementById('pickSub').textContent='3개 모델이 모두 일치하고 기준 확률을 통과할 때만 픽 표시';
+  }
+
+  document.getElementById('statDir').textContent=dir(dirs['통계AI']);
+  document.getElementById('gruDir').textContent=dir(dirs['GRU']);
+  document.getElementById('trfDir').textContent=dir(dirs['Transformer']);
+  document.getElementById('statProb').textContent='P '+pct(probs['통계AI']);
+  document.getElementById('gruProb').textContent='P '+pct(probs['GRU']);
+  document.getElementById('trfProb').textContent='P '+pct(probs['Transformer']);
+
+  renderRoad(s.live||[]);
+  document.getElementById('shoeNo').textContent=s.shoe_no+'슈';
+  document.getElementById('rounds').textContent=s.shoe_stats.rounds+'판';
+  document.getElementById('shoePicks').textContent=s.shoe_stats.picks+'회';
+  document.getElementById('shoeWins').textContent=s.shoe_stats.wins;
+  document.getElementById('shoeLosses').textContent=s.shoe_stats.losses;
+  const sp=document.getElementById('shoeProfit');
+  sp.textContent=(s.shoe_stats.profit>0?'+':'')+fmt(s.shoe_stats.profit);
+  sp.className=s.shoe_stats.profit>0?'pos':s.shoe_stats.profit<0?'neg':'';
+  document.getElementById('shoeInfo').textContent=`현재 ${s.live.length}판 · 완료된 슈 ${s.shoes}개`;
+
+  document.getElementById('moneyInfo').innerHTML=
+    `현재 잔액 <span class="money">${fmt(s.bankroll)}</span> · 기본 배팅 ${fmt(s.bet)} · 현재 슈 당첨 ${s.shoe_stats.wins} / 미당첨 ${s.shoe_stats.losses}`;
+
+  const tb=document.getElementById('history');tb.innerHTML='';
+  const current=(s.history||[]).filter(x=>x.shoe_no===s.shoe_no);
+  [...current].reverse().forEach(x=>{
+    const tr=document.createElement('tr');
+    const result=x.win===true?'당첨':x.win===false?'미당첨':'미배팅';
+    const cls=x.win===true?'win':x.win===false?'loss':'wait';
+    const moneyCls=x.profit>0?'pos':x.profit<0?'neg':'';
+    tr.innerHTML=`<td>${x.round}</td><td>${x.pick||'보류'}</td><td>${x.actual}</td><td><span class="badge ${cls}">${result}</span></td><td class="${moneyCls}">${x.profit>0?'+':''}${fmt(x.profit)}</td><td>${fmt(x.bankroll_after)}</td>`;
+    tb.appendChild(tr);
+  });
+
+  const st=document.getElementById('settlements');st.innerHTML='';
+  [...(s.shoe_settlements||[])].reverse().forEach(x=>{
+    const tr=document.createElement('tr');
+    const cls=x.profit>0?'pos':x.profit<0?'neg':'';
+    tr.innerHTML=`<td>${x.shoe_no}슈</td><td>${x.rounds}</td><td>${x.picks}</td><td>${x.wins}</td><td>${x.losses}</td><td class="${cls}">${x.profit>0?'+':''}${fmt(x.profit)}</td><td>${fmt(x.end_bankroll)}</td>`;
+    st.appendChild(tr);
+  });
+
+  document.getElementById('bankroll').textContent=fmt(s.bankroll);
+  document.getElementById('totalPicks').textContent=s.stats.picks+'회';
+  document.getElementById('totalWins').textContent=s.stats.wins;
+  document.getElementById('totalLosses').textContent=s.stats.losses;
+}
+
+async function sendResult(result){
+  await api('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({result})});
+  refresh();
+}
+async function undo(){
+  await api('/undo',{method:'POST'});
+  refresh();
+}
+async function endShoe(){
+  if(!confirm('현재 슈를 정산하고 마감할까요? 마감 후 이 슈는 슈별 정산표에 저장됩니다.'))return;
+  await api('/shoe/end',{method:'POST'});
+  refresh();
+}
+refresh();
+</script>
+</body>
+</html>
