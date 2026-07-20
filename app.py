@@ -155,43 +155,69 @@ def stat_prob(seq):
         vals.append(((p + 1) / (p + b + 2), w))
     return sum(v * w for v, w in vals) / sum(w for _, w in vals) if vals else 0.5
 
-def predict(seq, min_hands=10, threshold=0.54):
+def predict(seq, min_hands=10, stat_threshold=0.58, model_threshold=0.54):
     s = clean(seq)
+
     if len(s) < min_hands:
         return {
             "status": "학습중",
             "final": None,
             "need": min_hands - len(s),
             "all_agree": False,
+            "trained": load_models(),
         }
 
     sp = stat_prob(s)
+    stat_dir = "P" if sp >= 0.5 else "B"
+    stat_conf = max(sp, 1 - sp)
     ready = load_models()
 
-    if ready and len(s) >= 20:
-        x = torch.tensor([encode(s)[-20:]], dtype=torch.long)
-        with torch.no_grad():
-            gp = torch.sigmoid(gru(x)).item()
-            tp = torch.sigmoid(trf(x)).item()
-    else:
-        gp = tp = 0.5
+    # 모델 학습 전: 통계 AI가 58% 이상이면 픽
+    if not ready or len(s) < 20:
+        final = stat_dir if stat_conf >= stat_threshold else None
+        return {
+            "status": "픽" if final else "보류",
+            "final": final,
+            "probabilities": {"통계AI": sp, "GRU": 0.5, "Transformer": 0.5},
+            "directions": {"통계AI": stat_dir, "GRU": "-", "Transformer": "-"},
+            "confidence_pass": {
+                "통계AI": stat_conf >= stat_threshold,
+                "GRU": False,
+                "Transformer": False,
+            },
+            "all_agree": False,
+            "trained": ready,
+            "threshold": stat_threshold,
+        }
+
+    x = torch.tensor([encode(s)[-20:]], dtype=torch.long)
+    with torch.no_grad():
+        gp = torch.sigmoid(gru(x)).item()
+        tp = torch.sigmoid(trf(x)).item()
 
     probs = {"통계AI": sp, "GRU": gp, "Transformer": tp}
     dirs = {k: "P" if v >= 0.5 else "B" for k, v in probs.items()}
-    conf = {k: max(v, 1 - v) >= threshold for k, v in probs.items()}
+    conf = {k: max(v, 1-v) >= model_threshold for k, v in probs.items()}
 
+    p_votes = sum(1 for v in dirs.values() if v == "P")
+    majority = "P" if p_votes >= 2 else "B"
     all_agree = len(set(dirs.values())) == 1
-    final = next(iter(dirs.values())) if ready and all_agree and all(conf.values()) else None
+
+    if all_agree and all(conf.values()):
+        final = majority
+    else:
+        supporters = [k for k, v in dirs.items() if v == majority and conf[k]]
+        final = majority if len(supporters) >= 2 else None
 
     return {
-        "status": "3개 일치 픽" if final else "보류",
+        "status": "픽" if final else "보류",
         "final": final,
         "probabilities": probs,
         "directions": dirs,
         "confidence_pass": conf,
         "all_agree": all_agree,
         "trained": ready,
-        "threshold": threshold,
+        "threshold": model_threshold,
     }
 
 def current_stats(d=None):
