@@ -489,43 +489,68 @@ def predict(seq):
         and len(set(directions.values())) == 1
     )
 
+    # 3개 모델 중 다수결 방향(2개 이상 일치)을 계산
+    p_votes = sum(1 for value in directions.values() if value == "P")
+    b_votes = sum(1 for value in directions.values() if value == "B")
+    majority_direction = "P" if p_votes >= 2 else ("B" if b_votes >= 2 else None)
+
+    # 각 모델이 자신이 선택한 방향에 대해 가진 확률
     selected_confidences = {
         key: (value if directions.get(key) == "P" else 1 - value)
         for key, value in probabilities.items()
         if directions.get(key) in ("P", "B")
     }
 
-    strong_models = sum(
-        1 for value in selected_confidences.values()
+    # 다수 방향을 지지하는 모델만 따로 검사
+    supporting_models = [
+        key for key, value in directions.items()
+        if majority_direction and value == majority_direction
+    ]
+    supporting_confidences = [
+        selected_confidences[key]
+        for key in supporting_models
+        if key in selected_confidences
+    ]
+
+    strong_supporters = sum(
+        1 for value in supporting_confidences
         if value >= MODEL_THRESHOLD
     )
-    minimum_confidence = (
-        min(selected_confidences.values())
-        if selected_confidences else 0.0
+    supporter_average = (
+        sum(supporting_confidences) / len(supporting_confidences)
+        if supporting_confidences else 0.0
     )
-    average_confidence = (
-        sum(selected_confidences.values()) / len(selected_confidences)
-        if selected_confidences else 0.0
+    supporter_minimum = (
+        min(supporting_confidences)
+        if supporting_confidences else 0.0
     )
 
+    # 최종 기준:
+    # 1) 3개 중 2개 이상 같은 방향
+    # 2) 같은 방향을 지지하는 모델 중 2개 이상이 53% 이상
+    # 3) 지지 모델 평균 확률도 53% 이상
     pick_allowed = (
-        all_agree
-        and strong_models >= 2
-        and minimum_confidence >= MIN_MODEL_CONFIDENCE
-        and average_confidence >= AVERAGE_CONFIDENCE
+        training_state["trained"]
+        and len(series) >= WINDOW
+        and majority_direction is not None
+        and len(supporting_models) >= 2
+        and strong_supporters >= 2
+        and supporter_average >= MODEL_THRESHOLD
     )
-    final = directions["통계AI"] if pick_allowed else None
+    final = majority_direction if pick_allowed else None
 
     return {
-        "status": "3개 방향 일치 픽" if final else "보류",
+        "status": "2개 이상 일치 픽" if final else "보류",
         "final": final,
         "probabilities": probabilities,
         "directions": directions,
         "confidence_pass": confidence_pass,
         "selected_confidences": selected_confidences,
-        "strong_models": strong_models,
-        "minimum_confidence": minimum_confidence,
-        "average_confidence": average_confidence,
+        "majority_direction": majority_direction,
+        "supporting_models": supporting_models,
+        "strong_models": strong_supporters,
+        "minimum_confidence": supporter_minimum,
+        "average_confidence": supporter_average,
         "all_agree": all_agree,
         "trained": training_state["trained"],
         "threshold": MODEL_THRESHOLD,
