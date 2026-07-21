@@ -1,21 +1,47 @@
 import json
+import os
+import threading
 from pathlib import Path
 from typing import Literal, List
+
 import torch
 import torch.nn as nn
-from fastapi import FastAPI, HTTPException
+
+torch.set_num_threads(1)
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data.json"
 MODEL = ROOT / "models.pt"
-BASELINE = json.loads((ROOT / "baseline.json").read_text(encoding="utf-8"))
+BASELINE_FILE = ROOT / "baseline.json"
+
+try:
+    BASELINE = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
+except Exception:
+    BASELINE = {}
 
 app = FastAPI(title="바카라 트리플 AI 프로 모바일 클라우드")
 
 START_BANKROLL = 3_000_000
 BET = 100_000
+WINDOW = 20
+MIN_TRAIN_SAMPLES = 20
+MODEL_THRESHOLD = 0.54
+
+db_lock = threading.RLock()
+model_lock = threading.RLock()
+training_lock = threading.Lock()
+training_state = {
+    "running": False,
+    "trained": False,
+    "samples": 0,
+    "gru_validation": None,
+    "transformer_validation": None,
+    "error": None,
+}
+
 
 def default_db():
     return {
@@ -29,423 +55,742 @@ def default_db():
         "current_shoe_start_bankroll": START_BANKROLL,
     }
 
+
+def normalize_db(d):
+    defaults = default_db()
+    if not isinstance(d, dict):
+        d = {}
+    for key, value in defaults.items():
+        if key not in d:
+            d[key] = value.copy() if isinstance(value, list) else value
+
+    for key in ("shoes", "live", "predictions", "history", "shoe_settlements"):
+        if not isinstance(d.get(key), list):
+            d[key] = []
+
+    try:
+        d["bankroll"] = int(d.get("bankroll", START_BANKROLL))
+    except Exception:
+        d["bankroll"] = START_BANKROLL
+
+    try:
+        d["bet"] = int(d.get("bet", BET))
+    except Exception:
+        d["bet"] = BET
+
+    try:
+        d["current_shoe_start_bankroll"] = int(
+            d.get("current_shoe_start_bankroll", d["bankroll"])
+        )
+    except Exception:
+        d["current_shoe_start_bankroll"] = d["bankroll"]
+
+    return d
+
+
 def load_db():
-    if DB.exists():
-        d = json.loads(DB.read_text(encoding="utf-8"))
-        defaults = default_db()
-        for k, v in defaults.items():
-            d.setdefault(k, v)
-        if not isinstance(d.get("shoe_settlements"), list):
-            d["shoe_settlements"] = []
-        return d
-    return default_db()
+    with db_lock:
+        if not DB.exists():
+            return default_db()
+        try:
+            return normalize_db(json.loads(DB.read_text(encoding="utf-8")))
+        except Exception:
+            # 손상된 파일은 백업하고 새 DB로 복구
+            try:
+                broken = DB.with_suffix(".broken.json")
+                DB.replace(broken)
+            except Exception:
+                pass
+            return default_db()
 
-def save_db(x):
-    DB.write_text(json.dumps(x, ensure_ascii=False, indent=2), encoding="utf-8")
 
-def clean(s):
-    return [x for x in s if x in ("P", "B")]
+def save_db(data):
+    normalized = normalize_db(data)
+    temp = DB.with_suffix(".tmp")
+    with db_lock:
+        temp.write_text(
+            json.dumps(normalized, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temp, DB)
 
-def encode(s):
-    return [1 if x == "P" else 0 for x in clean(s)]
 
-class GRU(nn.Module):
+def clean(items):
+    return [x for x in items if x in ("P", "B")]
+
+
+def encode(items):
+    return [1 if x == "P" else 0 for x in clean(items)]
+
+
+class GRUModel(nn.Module):
     def __init__(self):
         super().__init__()
-        self.e = nn.Embedding(2, 8)
-        self.r = nn.GRU(8, 24, batch_first=True)
-        self.f = nn.Linear(24, 1)
+        self.embedding = nn.Embedding(2, 4)
+        self.gru = nn.GRU(4, 8, batch_first=True)
+        self.output = nn.Linear(8, 1)
 
     def forward(self, x):
-        _, h = self.r(self.e(x))
-        return self.f(h[-1]).squeeze(-1)
+        _, hidden = self.gru(self.embedding(x))
+        return self.output(hidden[-1]).squeeze(-1)
 
-class Transformer(nn.Module):
+
+class TransformerModel(nn.Module):
     def __init__(self):
         super().__init__()
-        self.e = nn.Embedding(2, 16)
-        layer = nn.TransformerEncoderLayer(16, 2, 32, batch_first=True)
-        self.t = nn.TransformerEncoder(layer, 2)
-        self.f = nn.Linear(16, 1)
+        self.embedding = nn.Embedding(2, 8)
+        layer = nn.TransformerEncoderLayer(
+            d_model=8,
+            nhead=1,
+            dim_feedforward=16,
+            dropout=0.0,
+            batch_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(layer, num_layers=1)
+        self.output = nn.Linear(8, 1)
 
     def forward(self, x):
-        return self.f(self.t(self.e(x))[:, -1]).squeeze(-1)
+        encoded = self.encoder(self.embedding(x))
+        return self.output(encoded[:, -1]).squeeze(-1)
 
-gru = GRU()
-trf = Transformer()
 
-def make_xy(shoes, w=20):
-    X, Y = [], []
-    for sh in shoes:
-        s = encode(sh)
-        for i in range(w, len(s)):
-            X.append(s[i-w:i])
-            Y.append(s[i])
-    if not X:
+gru = GRUModel()
+transformer = TransformerModel()
+
+
+def build_training_data(db, window=WINDOW):
+    shoes = list(db.get("shoes", []))
+    live = clean(db.get("live", []))
+    if len(live) > window:
+        shoes.append(live)
+
+    x_values, y_values = [], []
+    for shoe in shoes:
+        seq = encode(shoe)
+        for idx in range(window, len(seq)):
+            x_values.append(seq[idx - window:idx])
+            y_values.append(seq[idx])
+
+    if not x_values:
         return None, None
-    return torch.tensor(X, dtype=torch.long), torch.tensor(Y, dtype=torch.float32)
 
-def train_models(min_samples=20):
-    d = load_db()
+    return (
+        torch.tensor(x_values, dtype=torch.long),
+        torch.tensor(y_values, dtype=torch.float32),
+    )
 
-    # 완료된 슈 + 현재 진행 중인 슈의 "이미 나온 결과"만 학습에 사용
-    # 다음 판의 정답을 미리 보는 데이터 누수는 없음.
-    training_shoes = list(d["shoes"])
-    if len(clean(d.get("live", []))) >= 21:
-        training_shoes.append(d["live"])
 
-    X, Y = make_xy(training_shoes)
-    samples = 0 if X is None else len(X)
+def model_sample_count(db=None):
+    db = db or load_db()
+    x_values, _ = build_training_data(db)
+    return 0 if x_values is None else len(x_values)
 
-    if X is None or samples < min_samples:
-        return {
-            "trained": False,
-            "samples": samples,
-            "reason": f"학습표본 {min_samples}개 미만",
-        }
-
-    # 데이터가 적을 때도 검증셋이 최소 1개는 남도록 분리
-    if samples >= 10:
-        cut = min(samples - 1, max(1, int(samples * 0.8)))
-    else:
-        cut = samples
-
-    xt, yt = X[:cut], Y[:cut]
-    xv, yv = X[cut:], Y[cut:]
-
-    # 매 학습 때 모델을 새로 초기화해 이전 학습 찌꺼기 누적을 방지
-    global gru, trf
-    gru = GRU()
-    trf = Transformer()
-
-    opt = torch.optim.Adam(list(gru.parameters()) + list(trf.parameters()), lr=0.002)
-    loss = nn.BCEWithLogitsLoss()
-
-    gru.train()
-    trf.train()
-    for _ in range(30):
-        opt.zero_grad()
-        l = loss(gru(xt), yt) + loss(trf(xt), yt)
-        l.backward()
-        opt.step()
-
-    gru.eval()
-    trf.eval()
-
-    with torch.no_grad():
-        if len(xv):
-            ga = ((torch.sigmoid(gru(xv)) >= 0.5) == yv.bool()).float().mean().item()
-            ta = ((torch.sigmoid(trf(xv)) >= 0.5) == yv.bool()).float().mean().item()
-        else:
-            ga = ta = 0.0
-
-    torch.save({
-        "gru": gru.state_dict(),
-        "trf": trf.state_dict(),
-        "samples": samples,
-        "gru_validation": ga,
-        "transformer_validation": ta,
-    }, MODEL)
-
-    return {
-        "trained": True,
-        "samples": samples,
-        "gru_validation": ga,
-        "transformer_validation": ta,
-    }
 
 def load_models():
-    global gru, trf
+    global gru, transformer
     if not MODEL.exists():
         return False
+
     try:
-        z = torch.load(MODEL, map_location="cpu")
-        gru.load_state_dict(z["gru"])
-        trf.load_state_dict(z["trf"])
-        gru.eval()
-        trf.eval()
+        checkpoint = torch.load(MODEL, map_location="cpu")
+        new_gru = GRUModel()
+        new_transformer = TransformerModel()
+        new_gru.load_state_dict(checkpoint["gru"])
+        new_transformer.load_state_dict(checkpoint["transformer"])
+        new_gru.eval()
+        new_transformer.eval()
+
+        with model_lock:
+            gru = new_gru
+            transformer = new_transformer
+
+        training_state.update({
+            "trained": True,
+            "samples": int(checkpoint.get("samples", 0)),
+            "gru_validation": checkpoint.get("gru_validation"),
+            "transformer_validation": checkpoint.get("transformer_validation"),
+            "error": None,
+        })
         return True
-    except Exception:
-        # 손상되었거나 코드 변경으로 호환되지 않는 모델 파일은 삭제 후 재학습 가능하게 처리
+    except Exception as exc:
+        training_state["error"] = f"모델 로드 실패: {exc}"
         try:
             MODEL.unlink()
         except Exception:
             pass
         return False
 
-def ensure_models():
-    """모델 파일이 없을 때 저장된 결과로 자동 재학습한다."""
-    if load_models():
-        return True
-    result = train_models(min_samples=20)
-    return bool(result.get("trained"))
+
+def train_models():
+    global gru, transformer
+
+    # 중복 학습 방지
+    if not training_lock.acquire(blocking=False):
+        return {
+            "trained": training_state["trained"],
+            "running": True,
+            "samples": training_state["samples"],
+        }
+
+    training_state["running"] = True
+    training_state["error"] = None
+
+    try:
+        db = load_db()
+        x_values, y_values = build_training_data(db)
+        samples = 0 if x_values is None else len(x_values)
+        training_state["samples"] = samples
+
+        if x_values is None or samples < MIN_TRAIN_SAMPLES:
+            training_state.update({
+                "trained": False,
+                "gru_validation": None,
+                "transformer_validation": None,
+            })
+            return {
+                "trained": False,
+                "running": False,
+                "samples": samples,
+                "reason": f"학습표본 {MIN_TRAIN_SAMPLES}개 미만",
+            }
+
+        # 시간 순서 보존: 앞 80% 학습, 뒤 20% 검증
+        split = max(1, int(samples * 0.8))
+        if split >= samples:
+            split = samples - 1
+
+        train_x, train_y = x_values[:split], y_values[:split]
+        valid_x, valid_y = x_values[split:], y_values[split:]
+
+        new_gru = GRUModel()
+        new_transformer = TransformerModel()
+        optimizer = torch.optim.Adam(
+            list(new_gru.parameters()) + list(new_transformer.parameters()),
+            lr=0.002,
+        )
+        criterion = nn.BCEWithLogitsLoss()
+
+        new_gru.train()
+        new_transformer.train()
+
+        # 무료 Render에서 입력이 멈추지 않도록 학습량 제한
+        for _ in range(3):
+            optimizer.zero_grad()
+            loss = (
+                criterion(new_gru(train_x), train_y)
+                + criterion(new_transformer(train_x), train_y)
+            )
+            loss.backward()
+            optimizer.step()
+
+        new_gru.eval()
+        new_transformer.eval()
+
+        with torch.no_grad():
+            if len(valid_x):
+                gru_accuracy = (
+                    (torch.sigmoid(new_gru(valid_x)) >= 0.5) == valid_y.bool()
+                ).float().mean().item()
+                transformer_accuracy = (
+                    (torch.sigmoid(new_transformer(valid_x)) >= 0.5)
+                    == valid_y.bool()
+                ).float().mean().item()
+            else:
+                gru_accuracy = 0.0
+                transformer_accuracy = 0.0
+
+        checkpoint = {
+            "gru": new_gru.state_dict(),
+            "transformer": new_transformer.state_dict(),
+            "samples": samples,
+            "gru_validation": gru_accuracy,
+            "transformer_validation": transformer_accuracy,
+        }
+        temp_model = MODEL.with_suffix(".tmp")
+        torch.save(checkpoint, temp_model)
+        os.replace(temp_model, MODEL)
+
+        with model_lock:
+            gru = new_gru
+            transformer = new_transformer
+
+        training_state.update({
+            "trained": True,
+            "samples": samples,
+            "gru_validation": gru_accuracy,
+            "transformer_validation": transformer_accuracy,
+            "error": None,
+        })
+
+        return {
+            "trained": True,
+            "running": False,
+            "samples": samples,
+            "gru_validation": gru_accuracy,
+            "transformer_validation": transformer_accuracy,
+        }
+
+    except Exception as exc:
+        training_state["error"] = str(exc)
+        return {
+            "trained": False,
+            "running": False,
+            "samples": training_state["samples"],
+            "error": str(exc),
+        }
+    finally:
+        training_state["running"] = False
+        training_lock.release()
+
+
+def schedule_training():
+    if training_state["running"]:
+        return
+    if model_sample_count() < MIN_TRAIN_SAMPLES:
+        return
+    thread = threading.Thread(target=train_models, daemon=True)
+    thread.start()
+
 
 def stat_prob(seq):
-    s = clean(seq)
-    hist = load_db()["shoes"] + [s]
-    vals = []
-    for k, w in [(1, 1.0), (2, 1.5), (3, 2.0)]:
-        if len(s) < k:
+    current = clean(seq)
+    historical = load_db().get("shoes", []) + [current]
+    weighted = []
+
+    for context_length, weight in ((1, 1.0), (2, 1.5), (3, 2.0)):
+        if len(current) < context_length:
             continue
-        ctx = tuple(s[-k:])
-        p = b = 0
-        for sh in hist:
-            q = clean(sh)
-            for i in range(k, len(q)):
-                if tuple(q[i-k:i]) == ctx:
-                    if q[i] == "P":
-                        p += 1
+
+        context = tuple(current[-context_length:])
+        player_count = banker_count = 0
+
+        for shoe in historical:
+            series = clean(shoe)
+            for idx in range(context_length, len(series)):
+                if tuple(series[idx - context_length:idx]) == context:
+                    if series[idx] == "P":
+                        player_count += 1
                     else:
-                        b += 1
-        vals.append(((p + 1) / (p + b + 2), w))
-    return sum(v * w for v, w in vals) / sum(w for _, w in vals) if vals else 0.5
+                        banker_count += 1
 
-def predict(seq, min_hands=10, stat_threshold=0.58, model_threshold=0.54):
-    s = clean(seq)
+        probability = (player_count + 1) / (
+            player_count + banker_count + 2
+        )
+        weighted.append((probability, weight))
 
-    if len(s) < min_hands:
+    if not weighted:
+        return 0.5
+
+    return sum(value * weight for value, weight in weighted) / sum(
+        weight for _, weight in weighted
+    )
+
+
+def predict(seq):
+    series = clean(seq)
+
+    if len(series) < 10:
         return {
             "status": "학습중",
             "final": None,
-            "need": min_hands - len(s),
-            "probabilities": {"통계AI": 0.5, "GRU": 0.5, "Transformer": 0.5},
-            "directions": {"통계AI": "-", "GRU": "-", "Transformer": "-"},
-            "confidence_pass": {"통계AI": False, "GRU": False, "Transformer": False},
+            "need": 10 - len(series),
+            "probabilities": {
+                "통계AI": 0.5,
+                "GRU": 0.5,
+                "Transformer": 0.5,
+            },
+            "directions": {
+                "통계AI": "-",
+                "GRU": "-",
+                "Transformer": "-",
+            },
+            "confidence_pass": {
+                "통계AI": False,
+                "GRU": False,
+                "Transformer": False,
+            },
             "all_agree": False,
-            "trained": False,
-            "threshold": model_threshold,
+            "trained": training_state["trained"],
+            "threshold": MODEL_THRESHOLD,
+            "training": dict(training_state),
         }
 
-    sp = stat_prob(s)
-    stat_dir = "P" if sp >= 0.5 else "B"
-    stat_conf = max(sp, 1 - sp)
+    statistical_probability = stat_prob(series)
+    statistical_direction = "P" if statistical_probability >= 0.5 else "B"
 
-    # 모델이 없으면 현재까지 저장된 결과로 자동 학습 시도
-    ready = ensure_models()
+    # 저장된 모델이 있으면 1회 로드
+    if not training_state["trained"]:
+        load_models()
 
-    if ready and len(s) >= 20:
-        x = torch.tensor([encode(s)[-20:]], dtype=torch.long)
-        with torch.no_grad():
-            gp = torch.sigmoid(gru(x)).item()
-            tp = torch.sigmoid(trf(x)).item()
+    if training_state["trained"] and len(series) >= WINDOW:
+        input_tensor = torch.tensor(
+            [encode(series)[-WINDOW:]],
+            dtype=torch.long,
+        )
+        try:
+            with model_lock, torch.no_grad():
+                gru_probability = torch.sigmoid(gru(input_tensor)).item()
+                transformer_probability = torch.sigmoid(
+                    transformer(input_tensor)
+                ).item()
+        except Exception as exc:
+            training_state["trained"] = False
+            training_state["error"] = f"예측 실패: {exc}"
+            gru_probability = transformer_probability = 0.5
+    else:
+        gru_probability = transformer_probability = 0.5
 
-        probs = {"통계AI": sp, "GRU": gp, "Transformer": tp}
-        dirs = {k: "P" if v >= 0.5 else "B" for k, v in probs.items()}
-        conf = {k: max(v, 1-v) >= model_threshold for k, v in probs.items()}
+    probabilities = {
+        "통계AI": statistical_probability,
+        "GRU": gru_probability,
+        "Transformer": transformer_probability,
+    }
 
-        p_votes = sum(1 for v in dirs.values() if v == "P")
-        majority = "P" if p_votes >= 2 else "B"
-        all_agree = len(set(dirs.values())) == 1
-
-        # 최종 픽은 반드시 3개 모델 방향이 모두 일치하고,
-        # 세 모델 모두 신뢰도 기준을 통과한 경우에만 제공
-        final = majority if (all_agree and all(conf.values())) else None
-
-        return {
-            "status": "3개 일치 픽" if final else "보류",
-            "final": final,
-            "probabilities": probs,
-            "directions": dirs,
-            "confidence_pass": conf,
-            "all_agree": all_agree,
-            "trained": True,
-            "threshold": model_threshold,
+    if training_state["trained"] and len(series) >= WINDOW:
+        directions = {
+            key: ("P" if value >= 0.5 else "B")
+            for key, value in probabilities.items()
         }
-
-    # 아직 딥러닝 모델 학습표본이 부족한 동안에는 통계 AI만 사용
-    final = stat_dir if stat_conf >= stat_threshold else None
-    return {
-        "status": "통계 AI 픽" if final else "보류",
-        "final": final,
-        "probabilities": {"통계AI": sp, "GRU": 0.5, "Transformer": 0.5},
-        "directions": {"통계AI": stat_dir, "GRU": "-", "Transformer": "-"},
-        "confidence_pass": {
-            "통계AI": stat_conf >= stat_threshold,
+        confidence_pass = {
+            key: max(value, 1 - value) >= MODEL_THRESHOLD
+            for key, value in probabilities.items()
+        }
+    else:
+        directions = {
+            "통계AI": statistical_direction,
+            "GRU": "-",
+            "Transformer": "-",
+        }
+        confidence_pass = {
+            "통계AI": False,
             "GRU": False,
             "Transformer": False,
-        },
-        "all_agree": False,
-        "trained": False,
-        "threshold": stat_threshold,
+        }
+
+    all_agree = (
+        training_state["trained"]
+        and len(series) >= WINDOW
+        and len(set(directions.values())) == 1
+    )
+
+    # 최종 픽은 세 모델 방향이 완전히 같고,
+    # 세 모델 모두 54% 이상 확신할 때만 제공
+    final = (
+        directions["통계AI"]
+        if all_agree and all(confidence_pass.values())
+        else None
+    )
+
+    return {
+        "status": "3개 일치 픽" if final else "보류",
+        "final": final,
+        "probabilities": probabilities,
+        "directions": directions,
+        "confidence_pass": confidence_pass,
+        "all_agree": all_agree,
+        "trained": training_state["trained"],
+        "threshold": MODEL_THRESHOLD,
+        "training": dict(training_state),
     }
 
-def current_stats(d=None):
-    d = d or load_db()
-    p = d["predictions"]
-    wins = sum(1 for x in p if x["win"])
-    losses = len(p) - wins
+
+def current_stats(db=None):
+    db = db or load_db()
+    predictions = db.get("predictions", [])
+    wins = sum(1 for item in predictions if item.get("win") is True)
+    losses = sum(1 for item in predictions if item.get("win") is False)
+    total = wins + losses
+
     return {
-        "picks": len(p),
+        "picks": total,
         "wins": wins,
         "losses": losses,
-        "accuracy": wins / len(p) if p else 0,
+        "accuracy": wins / total if total else 0,
     }
 
-def current_shoe_stats(d):
-    items = [x for x in d["history"] if x.get("shoe_no") == len(d["shoes"]) + 1]
-    picks = [x for x in items if x.get("pick") and x.get("actual") != "T"]
-    wins = sum(1 for x in picks if x.get("win") is True)
-    losses = sum(1 for x in picks if x.get("win") is False)
-    profit = sum(int(x.get("profit", 0)) for x in items)
+
+def current_shoe_stats(db):
+    current_shoe_number = len(db.get("shoes", [])) + 1
+    items = [
+        item
+        for item in db.get("history", [])
+        if item.get("shoe_no") == current_shoe_number
+    ]
+    picks = [
+        item
+        for item in items
+        if item.get("pick") in ("P", "B")
+        and item.get("actual") != "T"
+    ]
+
+    wins = sum(1 for item in picks if item.get("win") is True)
+    losses = sum(1 for item in picks if item.get("win") is False)
+    profit = sum(int(item.get("profit", 0)) for item in items)
+
     return {
-        "rounds": len(d["live"]),
+        "rounds": len(db.get("live", [])),
         "picks": len(picks),
         "wins": wins,
         "losses": losses,
         "profit": profit,
-        "start_bankroll": d["current_shoe_start_bankroll"],
-        "current_bankroll": d["bankroll"],
+        "start_bankroll": db.get(
+            "current_shoe_start_bankroll",
+            START_BANKROLL,
+        ),
+        "current_bankroll": db.get("bankroll", START_BANKROLL),
     }
 
-def state_payload(d=None):
-    d = d or load_db()
+
+def state_payload(db=None):
+    db = db or load_db()
+
+    try:
+        prediction = predict(db.get("live", []))
+    except Exception as exc:
+        training_state["error"] = f"상태 계산 실패: {exc}"
+        prediction = {
+            "status": "보류",
+            "final": None,
+            "probabilities": {
+                "통계AI": 0.5,
+                "GRU": 0.5,
+                "Transformer": 0.5,
+            },
+            "directions": {
+                "통계AI": "-",
+                "GRU": "-",
+                "Transformer": "-",
+            },
+            "confidence_pass": {
+                "통계AI": False,
+                "GRU": False,
+                "Transformer": False,
+            },
+            "all_agree": False,
+            "trained": False,
+            "threshold": MODEL_THRESHOLD,
+            "training": dict(training_state),
+        }
+
     return {
-        "live": d["live"],
-        "shoes": len(d["shoes"]),
-        "prediction": predict(d["live"]),
-        "stats": current_stats(d),
-        "shoe_stats": current_shoe_stats(d),
+        "live": db.get("live", []),
+        "shoes": len(db.get("shoes", [])),
+        "prediction": prediction,
+        "stats": current_stats(db),
+        "shoe_stats": current_shoe_stats(db),
         "baseline": BASELINE,
-        "bankroll": d["bankroll"],
-        "bet": d["bet"],
-        "history": d["history"][-200:],
-        "shoe_settlements": d["shoe_settlements"][-50:],
-        "shoe_no": len(d["shoes"]) + 1,
+        "bankroll": db.get("bankroll", START_BANKROLL),
+        "bet": db.get("bet", BET),
+        "history": db.get("history", [])[-200:],
+        "shoe_settlements": db.get("shoe_settlements", [])[-50:],
+        "shoe_no": len(db.get("shoes", [])) + 1,
     }
 
-class R(BaseModel):
+
+class ResultInput(BaseModel):
     result: Literal["P", "B", "T"]
 
-class S(BaseModel):
+
+class ShoeInput(BaseModel):
     results: List[Literal["P", "B", "T"]]
+
+
+@app.on_event("startup")
+def startup():
+    load_models()
+    schedule_training()
+
 
 @app.get("/", response_class=HTMLResponse)
 def home():
     return (ROOT / "index.html").read_text(encoding="utf-8")
 
+
 @app.get("/state")
 def state():
     return state_payload()
 
+
 @app.post("/result")
-def add_result(x: R):
-    d = load_db()
-    result = x.result.upper()
+def add_result(data: ResultInput, background_tasks: BackgroundTasks):
+    # 입력 처리 중에는 절대로 학습하지 않는다.
+    # 저장과 정산만 수행하므로 버튼이 멈추지 않는다.
+    with db_lock:
+        db = load_db()
 
-    if result not in ["P", "B", "T"]:
-        raise HTTPException(status_code=400, detail="결과는 P, B, T 중 하나여야 합니다.")
+        try:
+            before = predict(db.get("live", []))
+        except Exception:
+            before = {
+                "final": None,
+                "all_agree": False,
+            }
 
-    # 1) 결과 저장은 AI 계산과 분리해서 반드시 먼저 처리
-    try:
-        before = predict(d["live"])
-    except Exception:
-        # 예측 엔진 오류가 나도 입력 저장은 막지 않음
-        before = {
-            "status": "보류",
-            "final": None,
-            "probabilities": {"통계AI": 0.5, "GRU": 0.5, "Transformer": 0.5},
-            "directions": {"통계AI": "-", "GRU": "-", "Transformer": "-"},
-            "confidence_pass": {"통계AI": False, "GRU": False, "Transformer": False},
-            "all_agree": False,
-            "trained": False,
-        }
+        result = data.result
+        shoe_number = len(db.get("shoes", [])) + 1
+        round_number = len(db.get("live", [])) + 1
+        bankroll_before = int(db.get("bankroll", START_BANKROLL))
 
-    d["live"].append(result)
-
-    # 기존 히스토리/정산 기록은 최대한 유지
-    try:
         record = {
-            "hand": len(d["live"]),
+            "shoe_no": shoe_number,
+            "round": round_number,
             "pick": before.get("final"),
+            "all_agree": bool(before.get("all_agree", False)),
             "actual": result,
-            "all_agree": before.get("all_agree", False),
+            "win": None,
+            "profit": 0,
+            "bankroll_before": bankroll_before,
+            "bankroll_after": bankroll_before,
         }
-        d.setdefault("history", []).append(record)
-    except Exception:
-        pass
 
-    # 가장 중요한 부분: 먼저 저장
-    save_db(d)
+        if record["pick"] in ("P", "B") and result != "T":
+            win = record["pick"] == result
+            if win:
+                profit = BET if record["pick"] == "P" else 95_000
+            else:
+                profit = -BET
 
-    # 2) AI 재학습 실패는 입력 실패로 처리하지 않음
-    try:
-        pb_count = len(clean(d["live"]))
-        if pb_count >= 25 and pb_count % 10 == 5:
-            train_models(min_samples=20)
-    except Exception:
-        pass
+            record["win"] = win
+            record["profit"] = profit
+            db["bankroll"] = bankroll_before + profit
+            db.setdefault("predictions", []).append({
+                "pick": record["pick"],
+                "actual": result,
+                "win": win,
+                "shoe_no": shoe_number,
+                "round": round_number,
+            })
 
-    # 3) 응답 계산도 실패하면 저장된 현재 상태를 최소 형식으로 반환
-    try:
-        return state_payload(load_db())
-    except Exception:
-        return {
-            "ok": True,
-            "live": d["live"],
-            "message": "결과는 정상 저장되었습니다. AI 상태 계산 중 오류가 발생했습니다.",
-        }
+        db.setdefault("live", []).append(result)
+        record["bankroll_after"] = int(db.get("bankroll", bankroll_before))
+        db.setdefault("history", []).append(record)
+        save_db(db)
+
+    # 응답을 먼저 보낸 뒤 백그라운드에서만 재학습
+    if model_sample_count(db) >= MIN_TRAIN_SAMPLES:
+        background_tasks.add_task(schedule_training)
+
+    return state_payload(db)
+
 
 @app.post("/undo")
 def undo():
-    d = load_db()
-    if not d["live"]:
-        raise HTTPException(status_code=400, detail="취소할 결과가 없습니다.")
+    with db_lock:
+        db = load_db()
+        if not db.get("live"):
+            raise HTTPException(
+                status_code=400,
+                detail="취소할 결과가 없습니다.",
+            )
 
-    d["live"].pop()
+        db["live"].pop()
 
-    if d["history"]:
-        rec = d["history"].pop()
-        d["bankroll"] = rec.get("bankroll_before", d["bankroll"])
-        if rec.get("pick") and rec.get("actual") != "T" and d["predictions"]:
-            d["predictions"].pop()
+        if db.get("history"):
+            record = db["history"].pop()
+            db["bankroll"] = int(
+                record.get("bankroll_before", db.get("bankroll", START_BANKROLL))
+            )
 
-    save_db(d)
-    return state_payload(d)
+            if (
+                record.get("pick") in ("P", "B")
+                and record.get("actual") != "T"
+                and db.get("predictions")
+            ):
+                db["predictions"].pop()
+
+        save_db(db)
+
+    return state_payload(db)
+
 
 @app.post("/shoe/end")
-def end_shoe():
-    d = load_db()
-    if not d["live"]:
-        raise HTTPException(status_code=400, detail="현재 슈에 입력된 결과가 없습니다.")
+def end_shoe(background_tasks: BackgroundTasks):
+    with db_lock:
+        db = load_db()
+        if not db.get("live"):
+            raise HTTPException(
+                status_code=400,
+                detail="현재 슈에 입력된 결과가 없습니다.",
+            )
 
-    shoe_no = len(d["shoes"]) + 1
-    shoe_stats = current_shoe_stats(d)
+        shoe_number = len(db.get("shoes", [])) + 1
+        shoe_stats = current_shoe_stats(db)
 
-    settlement = {
-        "shoe_no": shoe_no,
-        "rounds": len(d["live"]),
-        "picks": shoe_stats["picks"],
-        "wins": shoe_stats["wins"],
-        "losses": shoe_stats["losses"],
-        "profit": shoe_stats["profit"],
-        "start_bankroll": d["current_shoe_start_bankroll"],
-        "end_bankroll": d["bankroll"],
+        settlement = {
+            "shoe_no": shoe_number,
+            "rounds": len(db["live"]),
+            "picks": shoe_stats["picks"],
+            "wins": shoe_stats["wins"],
+            "losses": shoe_stats["losses"],
+            "profit": shoe_stats["profit"],
+            "start_bankroll": db.get(
+                "current_shoe_start_bankroll",
+                START_BANKROLL,
+            ),
+            "end_bankroll": db.get("bankroll", START_BANKROLL),
+        }
+
+        db.setdefault("shoe_settlements", []).append(settlement)
+        db.setdefault("shoes", []).append(list(db["live"]))
+        db["live"] = []
+        db["current_shoe_start_bankroll"] = db.get(
+            "bankroll",
+            START_BANKROLL,
+        )
+        save_db(db)
+
+    background_tasks.add_task(schedule_training)
+
+    return {
+        "training": dict(training_state),
+        "state": state_payload(db),
     }
 
-    d["shoe_settlements"].append(settlement)
-    d["shoes"].append(d["live"])
-    d["live"] = []
-    d["current_shoe_start_bankroll"] = d["bankroll"]
-    save_db(d)
-
-    training = train_models()
-    return {"training": training, "state": state_payload(load_db())}
 
 @app.post("/shoe/import")
-def import_shoe(x: S):
-    d = load_db()
-    d["shoes"].append(x.results)
-    save_db(d)
-    training = train_models(min_samples=20)
-    return {"shoes": len(d["shoes"]), "training": training}
+def import_shoe(data: ShoeInput, background_tasks: BackgroundTasks):
+    with db_lock:
+        db = load_db()
+        db.setdefault("shoes", []).append(list(data.results))
+        save_db(db)
+
+    background_tasks.add_task(schedule_training)
+
+    return {
+        "shoes": len(db["shoes"]),
+        "training": dict(training_state),
+    }
+
 
 @app.post("/train")
 def train():
     return train_models()
 
+
 @app.post("/reset")
 def reset():
-    save_db(default_db())
+    global gru, transformer
+
+    with db_lock:
+        save_db(default_db())
+
+    with model_lock:
+        gru = GRUModel()
+        transformer = TransformerModel()
+
     if MODEL.exists():
-        MODEL.unlink()
+        try:
+            MODEL.unlink()
+        except Exception:
+            pass
+
+    training_state.update({
+        "running": False,
+        "trained": False,
+        "samples": 0,
+        "gru_validation": None,
+        "transformer_validation": None,
+        "error": None,
+    })
+
     return {"ok": True}
