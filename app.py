@@ -28,7 +28,9 @@ START_BANKROLL = 3_000_000
 BET = 100_000
 WINDOW = 20
 MIN_TRAIN_SAMPLES = 20
-MODEL_THRESHOLD = 0.54
+MODEL_THRESHOLD = 0.53
+MIN_MODEL_CONFIDENCE = 0.505
+AVERAGE_CONFIDENCE = 0.525
 
 db_lock = threading.RLock()
 model_lock = threading.RLock()
@@ -95,7 +97,15 @@ def load_db():
         try:
             return normalize_db(json.loads(DB.read_text(encoding="utf-8")))
         except Exception:
-            # 손상된 파일은 백업하고 새 DB로 복구
+            backup = ROOT / "data_backup.json"
+            try:
+                if backup.exists():
+                    return normalize_db(
+                        json.loads(backup.read_text(encoding="utf-8"))
+                    )
+            except Exception:
+                pass
+
             try:
                 broken = DB.with_suffix(".broken.json")
                 DB.replace(broken)
@@ -108,11 +118,17 @@ def save_db(data):
     normalized = normalize_db(data)
     temp = DB.with_suffix(".tmp")
     with db_lock:
-        temp.write_text(
-            json.dumps(normalized, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        payload = json.dumps(normalized, ensure_ascii=False, indent=2)
+        temp.write_text(payload, encoding="utf-8")
         os.replace(temp, DB)
+
+        try:
+            backup = ROOT / "data_backup.json"
+            backup_temp = ROOT / "data_backup.tmp"
+            backup_temp.write_text(payload, encoding="utf-8")
+            os.replace(backup_temp, backup)
+        except Exception:
+            pass
 
 
 def clean(items):
@@ -473,20 +489,43 @@ def predict(seq):
         and len(set(directions.values())) == 1
     )
 
-    # 최종 픽은 세 모델 방향이 완전히 같고,
-    # 세 모델 모두 54% 이상 확신할 때만 제공
-    final = (
-        directions["통계AI"]
-        if all_agree and all(confidence_pass.values())
-        else None
+    selected_confidences = {
+        key: (value if directions.get(key) == "P" else 1 - value)
+        for key, value in probabilities.items()
+        if directions.get(key) in ("P", "B")
+    }
+
+    strong_models = sum(
+        1 for value in selected_confidences.values()
+        if value >= MODEL_THRESHOLD
+    )
+    minimum_confidence = (
+        min(selected_confidences.values())
+        if selected_confidences else 0.0
+    )
+    average_confidence = (
+        sum(selected_confidences.values()) / len(selected_confidences)
+        if selected_confidences else 0.0
     )
 
+    pick_allowed = (
+        all_agree
+        and strong_models >= 2
+        and minimum_confidence >= MIN_MODEL_CONFIDENCE
+        and average_confidence >= AVERAGE_CONFIDENCE
+    )
+    final = directions["통계AI"] if pick_allowed else None
+
     return {
-        "status": "3개 일치 픽" if final else "보류",
+        "status": "3개 방향 일치 픽" if final else "보류",
         "final": final,
         "probabilities": probabilities,
         "directions": directions,
         "confidence_pass": confidence_pass,
+        "selected_confidences": selected_confidences,
+        "strong_models": strong_models,
+        "minimum_confidence": minimum_confidence,
+        "average_confidence": average_confidence,
         "all_agree": all_agree,
         "trained": training_state["trained"],
         "threshold": MODEL_THRESHOLD,
